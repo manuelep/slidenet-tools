@@ -1,0 +1,10 @@
+services:
+  latex:
+    build: .
+    image: slides-latex:local
+    entrypoint: ["build-tex"]
+    working_dir: /work
+    volumes:
+      - ../..:/work
+    environment:
+      NAME_CHECK: ${NAME_CHECK:-warn}
