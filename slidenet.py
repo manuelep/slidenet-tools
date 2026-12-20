@@ -21,7 +21,11 @@ from pathlib import Path
 MANIFEST = "slidenet.json"      # gestito dallo script: provenienza delle sezioni e rete di repo
 MODULO = "modulo.json"      # modificabile a mano: titolo e ordine delle sezioni del modulo
 SEZ_DIR = "sezioni"
+VERSIONE = "1.0.0"
 TEMA_DIR = "common"
+TOOLS_DIR = "tools"
+COMPONENTI = (TEMA_DIR, TOOLS_DIR)   # cartelle condivise, collegate a una repository sorgente
+ETICHETTE_COMPONENTI = {TEMA_DIR: "tema", TOOLS_DIR: "strumenti"}
 NOME_RE = re.compile(r"^[a-z0-9][a-z0-9_]*$")
 NOMI_RISERVATI = {"common", "tools"}
 ESTENSIONI_IMMAGINI = {".png", ".jpg", ".jpeg", ".pdf", ".gif", ".svg", ".eps"}
@@ -380,18 +384,59 @@ def cmd_derive(a):
     print("Per correggerla usa 'contribute %s'; per riceverne le novita' usa 'update %s'." % (nome, nome))
 
 
-def cmd_tema(a):
-    """Collega la cartella common/ (tema, preambolo, loghi) alla repository sorgente unica."""
+def cmd_componente(a):
+    """Collega common/ (tema) o tools/ (strumenti) a una repository sorgente."""
     richiedi_subtree()
     richiedi_pulito()
     m = carica()
-    if TEMA_DIR in m["derivati"] or Path(TEMA_DIR).exists():
-        raise Errore("%s/ esiste gia'. Per aggiornarlo usa 'update %s'." % (TEMA_DIR, TEMA_DIR))
+    nome = a.cartella
+    if nome in m["derivati"]:
+        raise Errore("%s/ e' gia' collegata a %s (%s).\nPer aggiornarla usa 'update %s'; per passare a un'altra versione "
+                     "cambia il campo \"ref\" in %s e lancia 'update'."
+                     % (nome, m["derivati"][nome]["origine"], m["derivati"][nome]["ref"], nome, MANIFEST))
     url = risolvi_url(a.origine, m)
-    aggiungi_derivato(m, TEMA_DIR, TEMA_DIR, url, a.ref or "main")
+    ref = a.ref or "main"
+    # controlli preliminari, prima di toccare qualsiasi file
+    if head_remoto(url, ref) is None:
+        raise Errore("Il branch o tag '%s' non esiste in %s." % (ref, url))
+    prima = out("rev-parse", "HEAD")
+    sostituita = False
+    if Path(nome).exists():
+        residui = [f for f in out("ls-files", "--others", "--exclude-standard", nome).splitlines()
+                   if "__pycache__" not in f]
+        if residui:
+            raise Errore("In %s/ ci sono file non tracciati che andrebbero persi:\n  %s\nSpostali o aggiungili a git "
+                         "e riprova." % (nome, "\n  ".join(residui[:10])))
+        if not conferma("La cartella %s/ esiste gia': la sostituisco con quella della sorgente? "
+                        "Eventuali modifiche locali andranno perse." % nome, a.si):
+            print("Annullato.")
+            return
+        git("rm", "-r", "-q", "--", nome)
+        if Path(nome).exists():          # resti non tracciati (es. __pycache__)
+            shutil.rmtree(nome, ignore_errors=True)
+        git("commit", "-m", "Rimuove la copia locale di %s (sostituita dalla sorgente)" % nome)
+        sostituita = True
+    try:
+        aggiungi_derivato(m, nome, nome, url, ref)
+    except Errore:
+        if sostituita:               # ripristina lo stato iniziale se il collegamento non riesce
+            git("reset", "--hard", prima)
+            print("Collegamento non riuscito: ripristinata la situazione precedente.", file=sys.stderr)
+        raise
     salva(m)
-    commit_se_serve("Registra la provenienza del tema", MANIFEST)
-    print("Tema collegato da %s." % url)
+    commit_se_serve("Registra la provenienza di %s" % nome, MANIFEST)
+    print("%s/ collegata a %s (%s)." % (nome, url, ref))
+    print("Per recepire le novita' della sorgente: 'update %s'. Non modificare %s/ in questa repository."
+          % (nome, nome))
+    if nome == TOOLS_DIR and sostituita:
+        print("Da ora lo script in uso e' quello della sorgente: controllane la versione con --version.")
+
+
+def cmd_tema(a):
+    """Scorciatoia: collega common/ alla repository sorgente del tema."""
+    a.cartella = TEMA_DIR
+    a.si = getattr(a, "si", False)
+    cmd_componente(a)
 
 
 def cmd_update(a):
@@ -403,7 +448,7 @@ def cmd_update(a):
     nomi = a.nomi or list(m["derivati"])
     for n in nomi:
         if n not in m["derivati"]:
-            raise Errore("'%s' non e' una sezione derivata o il tema collegato." % n)
+            raise Errore("'%s' non e' una sezione derivata ne' un componente collegato (common, tools)." % n)
     da_fare = []
     for n in nomi:
         e = m["derivati"][n]
@@ -440,8 +485,8 @@ def cmd_contribute(a):
     m = carica()
     nome = a.nome
     e = m["derivati"].get(nome)
-    if not e or nome == TEMA_DIR:
-        raise Errore("'%s' non e' una sezione derivata. Il tema si modifica nella sua repository." % nome)
+    if not e or nome in COMPONENTI:
+        raise Errore("'%s' non e' una sezione derivata. Tema e strumenti si modificano nella loro repository." % nome)
     git("fetch", e["origine"], e["ref"])
     if albero("FETCH_HEAD^{tree}") == albero("HEAD:%s" % e["prefisso"]):
         print("La sezione '%s' e' identica all'origine: non c'e' niente da proporre." % nome)
@@ -471,7 +516,7 @@ def cmd_detach(a):
     richiedi_pulito()
     m = carica()
     nome, nuovo = a.nome, a.nuovo_nome
-    if nome not in m["derivati"] or nome == TEMA_DIR:
+    if nome not in m["derivati"] or nome in COMPONENTI:
         raise Errore("'%s' non e' una sezione derivata." % nome)
     valida_nome(nuovo)
     if nuovo == nome:
@@ -504,7 +549,7 @@ def cmd_remove(a):
     richiedi_pulito()
     m = carica()
     nome = a.nome
-    if nome in m["derivati"] and nome != TEMA_DIR:
+    if nome in m["derivati"] and nome not in COMPONENTI:
         pref = m["derivati"].pop(nome)["prefisso"]
     elif nome in m["proprie"]:
         if not conferma("'%s' e' una sezione propria: la elimino da questa repository?" % nome, a.si):
@@ -672,7 +717,7 @@ def cmd_status(a):
                 stato = "modifiche locali (proponile con contribute %s)" % nome
             else:
                 stato = "allineata"
-        righe.append((nome, "tema" if nome == TEMA_DIR else "derivata", stato))
+        righe.append((nome, ETICHETTE_COMPONENTI.get(nome, "derivata"), stato))
     # cartelle non registrate
     sez = Path(SEZ_DIR)
     if sez.exists():
@@ -747,7 +792,7 @@ def cmd_compose(a):
 def cmd_check(a):
     m = carica()
     errori, avvisi = [], []
-    for n in m["proprie"] + [x for x in m["derivati"] if x != TEMA_DIR]:
+    for n in m["proprie"] + [x for x in m["derivati"] if x not in COMPONENTI]:
         pref = Path(prefisso_sezione(n))
         if not pref.exists():
             errori.append("%s: la cartella %s non esiste" % (n, pref))
@@ -774,7 +819,7 @@ def cmd_check(a):
     for v in avvisi:
         print("avviso   " + v)
     if a.compila and not errori:
-        obiettivi = ["%s/standalone.tex" % prefisso_sezione(n) for n in m["proprie"] + [x for x in m["derivati"] if x != TEMA_DIR]
+        obiettivi = ["%s/standalone.tex" % prefisso_sezione(n) for n in m["proprie"] + [x for x in m["derivati"] if x not in COMPONENTI]
                      if (Path(prefisso_sezione(n)) / "standalone.tex").exists()]
         for t in obiettivi:
             if compila(t) != 0:
@@ -802,6 +847,7 @@ def cmd_build(a):
 # ----------------------------------------------------------------------------
 def costruisci_parser():
     p = argparse.ArgumentParser(prog="slidenet", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--version", action="version", version="slidenet %s" % VERSIONE)
     sub = p.add_subparsers(dest="comando", metavar="<comando>")
 
     def nuovo(nome, aiuto, funzione):
@@ -827,9 +873,16 @@ def costruisci_parser():
     sp.add_argument("--ref", help="branch o tag (default: sezione/<nome>)")
     sp.add_argument("--usa", action="store_true", help="aggiungila anche a modulo.json")
 
-    sp = nuovo("tema", "collega la cartella common/ alla repository sorgente del tema", cmd_tema)
+    sp = nuovo("componente", "collega common/ (tema) o tools/ (strumenti) a una repository sorgente", cmd_componente)
+    sp.add_argument("cartella", choices=COMPONENTI)
+    sp.add_argument("origine", help="URL della repository sorgente (o nome di un peer)")
+    sp.add_argument("ref", nargs="?", help="branch o tag (default: main; per gli strumenti consigliato un tag)")
+    sp.add_argument("--si", action="store_true", help="non chiedere conferma se la cartella esiste gia'")
+
+    sp = nuovo("tema", "scorciatoia di 'componente common': collega il tema alla sua repository sorgente", cmd_tema)
     sp.add_argument("origine")
     sp.add_argument("ref", nargs="?")
+    sp.add_argument("--si", action="store_true")
 
     sp = nuovo("update", "aggiorna le sezioni derivate (tutte, e il tema, se non indichi il nome)", cmd_update)
     sp.add_argument("nomi", nargs="*")
