@@ -24,7 +24,7 @@ from pathlib import Path
 MANIFEST = "slidenet.json"      # gestito dallo script: provenienza delle sezioni e rete di repo
 MODULO = "modulo.json"      # modificabile a mano: titolo e ordine delle sezioni del modulo
 SEZ_DIR = "sezioni"
-VERSIONE = "1.1.0"
+VERSIONE = "1.1.1"
 TEMA_DIR = "common"
 TOOLS_DIR = "tools"
 COMPONENTI = (TEMA_DIR, TOOLS_DIR)   # cartelle condivise, collegate a una repository sorgente
