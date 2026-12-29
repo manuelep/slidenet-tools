@@ -10,18 +10,23 @@ Aiuto: python tools/slidenet.py --help      python tools/slidenet.py <comando> -
 Guida completa: README.md nella radice della repository.
 """
 import argparse
+import filecmp
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
+import unicodedata
 from pathlib import Path
 
 MANIFEST = "slidenet.json"      # gestito dallo script: provenienza delle sezioni e rete di repo
 MODULO = "modulo.json"      # modificabile a mano: titolo e ordine delle sezioni del modulo
 SEZ_DIR = "sezioni"
-VERSIONE = "1.0.0"
+VERSIONE = "1.3.0"
 TEMA_DIR = "common"
 TOOLS_DIR = "tools"
 COMPONENTI = (TEMA_DIR, TOOLS_DIR)   # cartelle condivise, collegate a una repository sorgente
@@ -240,6 +245,16 @@ MODELLO_MAIN = r"""% FILE GENERATO da "python tools/slidenet.py compose" a parti
 # ----------------------------------------------------------------------------
 # sezioni proprie
 # ----------------------------------------------------------------------------
+def crea_file_sezione(nome, titolo):
+    """Crea cartella, pics/, <nome>.tex (dal modello) e standalone.tex di una nuova sezione."""
+    d = Path(prefisso_sezione(nome))
+    (d / "pics").mkdir(parents=True)
+    (d / "pics" / ".gitkeep").write_text("", encoding="utf-8")
+    (d / ("%s.tex" % nome)).write_text(MODELLO_SEZIONE.replace("@TITOLO@", titolo), encoding="utf-8")
+    (d / "standalone.tex").write_text(
+        MODELLO_STANDALONE.replace("@NOME@", nome).replace("@TITOLO@", titolo), encoding="utf-8")
+
+
 def cmd_new_section(a):
     richiedi_subtree()
     nome = a.nome
@@ -252,12 +267,7 @@ def cmd_new_section(a):
         print("Attenzione: manca la cartella %s/ (collega il tema con il comando 'tema')." % TEMA_DIR)
     titolo = (a.titolo or nome.replace("_", " ")).strip()
     titolo = titolo[:1].upper() + titolo[1:]
-    d = Path(pref)
-    (d / "pics").mkdir(parents=True)
-    (d / "pics" / ".gitkeep").write_text("", encoding="utf-8")
-    (d / ("%s.tex" % nome)).write_text(MODELLO_SEZIONE.replace("@TITOLO@", titolo), encoding="utf-8")
-    (d / "standalone.tex").write_text(
-        MODELLO_STANDALONE.replace("@NOME@", nome).replace("@TITOLO@", titolo), encoding="utf-8")
+    crea_file_sezione(nome, titolo)
     m["proprie"].append(nome)
     salva(m)
     if a.usa:
@@ -831,15 +841,393 @@ def cmd_check(a):
     return 0
 
 
-def compila(tex):
+# ----------------------------------------------------------------------------
+# importazione di un file .tex esistente
+# ----------------------------------------------------------------------------
+# commenti e testo verbatim: vanno ignorati quando si cercano i comandi
+DA_IGNORARE_RE = re.compile(
+    r"(?P<tieni>\\\\|\\%)"
+    r"|\\verb\*?(?P<d>[^A-Za-z*\s]).*?(?P=d)"
+    r"|\\begin\{(?P<v>verbatim\*?|Verbatim|lstlisting|minted|comment)\}(?s:.*?)\\end\{(?P=v)\}"
+    r"|%[^\n]*")
+INCLUSIONE_RE = re.compile(r"\\(?:input|include)\s*\{([^{}\\#]+)\}")
+SEZIONE_RE = re.compile(r"\\section(?![A-Za-z@])\s*(?:<[^<>]*>)?\s*\*?\s*(?:\[[^\]]*\]\s*)?(?=\{)")
+IMMAGINE_RE = re.compile(r"\\(?:includegraphics|pgfimage)(?![A-Za-z@])\*?\s*(?:<[^<>]*>\s*)?"
+                         r"(?:\[[^\]]*\]\s*){0,2}\{(?P<percorso>[^{}]+)\}")
+ORDINE_ESTENSIONI = (".pdf", ".png", ".jpg", ".jpeg", ".eps", ".gif", ".svg")   # se il .tex la omette
+
+
+def maschera(tex):
+    """Copia di tex, lunga uguale, con commenti e verbatim sostituiti da spazi."""
+    def bianco(mm):
+        if mm.group("tieni"):
+            return mm.group(0)
+        return re.sub(r"[^\n]", " ", mm.group(0))
+    return DA_IGNORARE_RE.sub(bianco, tex)
+
+
+def leggi_tex(p):
+    try:
+        return p.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        print("Attenzione: %s non e' in UTF-8, lo leggo come Latin-1." % p)
+        return p.read_text(encoding="latin-1")
+
+
+def espandi_inclusioni(p, base, aperti=()):
+    """Testo di p con i file richiamati da \\input e \\include inseriti al loro posto."""
+    tex = leggi_tex(p)
+    pezzi, fine = [], 0
+    for mm in INCLUSIONE_RE.finditer(maschera(tex)):
+        nome = mm.group(1).strip()
+        f = base / nome
+        if not f.is_file():
+            f = base / (nome + ".tex")
+        if not f.is_file() or f.suffix.lower() != ".tex" or f.resolve() in (*aperti, p.resolve()):
+            continue
+        pezzi += [tex[fine:mm.start()], espandi_inclusioni(f, base, (*aperti, p.resolve()))]
+        fine = mm.end()
+    return "".join(pezzi) + tex[fine:]
+
+
+def argomento(tex, mascherato, i):
+    """Contenuto del gruppo {...} che inizia in posizione i (graffe annidate comprese)."""
+    livello = 0
+    for mm in re.finditer(r"\\.|[{}]", mascherato[i:], re.S):
+        if mm.group(0) == "{":
+            livello += 1
+        elif mm.group(0) == "}":
+            livello -= 1
+            if livello == 0:
+                return tex[i + 1:i + mm.start()]
+    raise Errore("Graffe non bilanciate vicino a: %s" % tex[i:i + 60])
+
+
+def dividi_in_sezioni(tex):
+    """(testo prima della prima section, [(titolo, codice)]) del corpo del documento."""
+    mask = maschera(tex)
+    inizio = mask.find("\\begin{document}")
+    inizio = 0 if inizio < 0 else inizio + len("\\begin{document}")
+    fine = mask.find("\\end{document}", inizio)
+    fine = len(tex) if fine < 0 else fine
+    trovate = list(SEZIONE_RE.finditer(mask, inizio, fine))
+    if not trovate:
+        return tex[inizio:fine], []
+    limiti = [mm.start() for mm in trovate] + [fine]
+    sezioni = [(" ".join(argomento(tex, mask, mm.end()).split()), tex[limiti[i]:limiti[i + 1]].rstrip() + "\n")
+               for i, mm in enumerate(trovate)]
+    return tex[inizio:limiti[0]], sezioni
+
+
+def nome_da_titolo(titolo):
+    t = re.sub(r"\\[`'^\"~=.]", "", titolo)          # accenti scritti come \'e
+    t = re.sub(r"\\[A-Za-z@]+\*?", " ", t)           # altri comandi LaTeX
+    t = unicodedata.normalize("NFKD", t).encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^a-z0-9]+", "_", t.lower()).strip("_")[:40].rstrip("_") or "sezione"
+
+
+def cartelle_grafiche(tex, base):
+    cartelle = [base]
+    mm = re.search(r"\\graphicspath\s*\{((?:\s*\{[^{}]*\})+)\s*\}", maschera(tex))
+    if mm:
+        cartelle += [base / c for c in re.findall(r"\{([^{}]*)\}", tex[mm.start(1):mm.end(1)])]
+    return cartelle
+
+
+def trova_immagine(rif, cartelle):
+    for c in cartelle:
+        p = c / rif
+        if p.is_file():
+            return p
+        for est in ORDINE_ESTENSIONI:
+            for e in (est, est.upper()):
+                q = p.parent / (p.name + e)
+                if q.is_file():
+                    return q
+    return None
+
+
+def importa_immagini(codice, nome, cartelle, occupati, avvisi):
+    """Copia in sezioni/<nome>/pics le immagini citate nel codice e toglie il percorso dai riferimenti.
+    'occupati' (nome senza estensione -> sezione) evita omonimie: tutte le pics sono nei percorsi di ricerca."""
+    pics = Path(prefisso_sezione(nome)) / "pics"
+    fatte, sostituzioni = {}, []
+    for mm in IMMAGINE_RE.finditer(maschera(codice)):
+        a, b = mm.span("percorso")
+        rif = codice[a:b].strip().strip('"')
+        if "\\" in rif or "#" in rif:
+            avvisi.append("%s: percorso costruito con macro, da sistemare a mano: %s" % (nome, rif))
+            continue
+        origine = trova_immagine(rif, cartelle)
+        base_rif = Path(rif).name
+        if origine is None:
+            if trova_immagine(base_rif, [Path(TEMA_DIR) / "pics"]):
+                sostituzioni.append((a, b, base_rif))        # e' un'immagine del tema
+            else:
+                avvisi.append("%s: immagine non trovata, riferimento lasciato invariato: %s" % (nome, rif))
+            continue
+        chiave = str(origine.resolve())
+        if chiave not in fatte:
+            tema = Path(TEMA_DIR) / "pics" / origine.name
+            if tema.is_file() and filecmp.cmp(str(tema), str(origine), shallow=False):
+                fatte[chiave] = origine.name                 # identica a quella del tema: non la copio
+            else:
+                stem, n = origine.stem, 1
+                while stem.lower() in occupati:
+                    n += 1
+                    stem = "%s_%s%s" % (origine.stem, nome, "" if n == 2 else "_%d" % (n - 1))
+                occupati[stem.lower()] = nome
+                fatte[chiave] = stem + origine.suffix
+                shutil.copy2(str(origine), str(pics / fatte[chiave]))
+                if stem != origine.stem:
+                    avvisi.append("%s: %s copiata come %s per evitare omonimie" % (nome, origine.name, fatte[chiave]))
+        copiata = Path(fatte[chiave])
+        con_estensione = base_rif.lower().endswith(origine.suffix.lower()) or "." in copiata.stem
+        sostituzioni.append((a, b, copiata.name if con_estensione else copiata.stem))
+    for a, b, nuovo in reversed(sostituzioni):
+        codice = codice[:a] + nuovo + codice[b:]
+    return codice
+
+
+def dati_presentazione(tex):
+    """Titolo, sottotitolo, autore e data dichiarati nel file importato."""
+    mask, dati = maschera(tex), {}
+    for comando, campo in (("title", "titolo"), ("subtitle", "sottotitolo"), ("author", "autore"), ("date", "data")):
+        mm = re.search(r"\\%s\s*(?:\[[^\]]*\]\s*)?(?=\{)" % comando, mask)
+        if mm:
+            valore = " ".join(argomento(tex, mask, mm.end()).split())
+            dati[campo] = "auto" if valore == "\\today" else valore
+    return dati
+
+
+def stessa_sezione(esistente, importato, nome):
+    """True se i due codici differiscono solo per spazi, commenti e percorsi o rinomine delle immagini."""
+    def normale(codice):
+        codice = maschera(codice)
+        for mm in reversed(list(IMMAGINE_RE.finditer(codice))):
+            a, b = mm.span("percorso")
+            f = Path(codice[a:b].strip().strip('"'))
+            stem = f.stem if f.suffix.lower() in ESTENSIONI_IMMAGINI else f.name
+            codice = codice[:a] + re.sub(r"_%s(_\d+)?$" % re.escape(nome), "", stem) + codice[b:]
+        return "".join(codice.split())
+    return normale(esistente) == normale(importato)
+
+
+def cmd_import_tex(a):
+    """Crea una sezione propria per ogni \\section di un file .tex e rigenera main.tex."""
+    richiedi_subtree()
+    richiedi_pulito()
+    sorgente = a.file
+    if not sorgente.is_file():
+        raise Errore("Il file %s non esiste." % sorgente)
+    principale = Path("main.tex")
+    if principale.exists():
+        if sorgente == principale.resolve():
+            raise Errore("main.tex viene rigenerato dallo script: rinomina il file da importare.")
+        if "FILE GENERATO" not in leggi_tex(principale)[:200]:
+            raise Errore("main.tex non e' stato generato dallo script e verrebbe sovrascritto: rinominalo e riprova.")
+
+    tex = espandi_inclusioni(sorgente, sorgente.parent)
+    prima, sezioni = dividi_in_sezioni(tex)
+    if not sezioni:
+        raise Errore("Nessun comando \\section trovato in %s." % sorgente)
+
+    # tutti i controlli prima di creare qualsiasi file
+    m, mod = carica(), carica_modulo()
+    for n in mod.get("sezioni", []):
+        if not (Path(prefisso_sezione(n)) / ("%s.tex" % n)).exists():
+            raise Errore("modulo.json elenca la sezione '%s', che non esiste: correggilo e riprova." % n)
+    piano, presi, ordine, riusate = [], set(), [], []
+    for titolo, codice in sezioni:
+        base = a.prefisso + nome_da_titolo(titolo)
+        nome, n = base, 1
+        while nome in presi or nome in NOMI_RISERVATI:
+            n += 1
+            nome = "%s_%d" % (base, n)
+        valida_nome(nome)
+        presi.add(nome)
+        ordine.append(nome)
+        registrata = nome in m["proprie"] or nome in m["derivati"]
+        if a.riusa and registrata and (Path(prefisso_sezione(nome)) / ("%s.tex" % nome)).exists():
+            riusate.append((nome, codice))
+            continue
+        if registrata or Path(prefisso_sezione(nome)).exists() or albero("refs/heads/sezione/%s" % nome):
+            raise Errore("Esiste gia' una sezione, una cartella o un branch '%s'. Non ho creato nulla. %s"
+                         "Con --prefisso puoi distinguere i nomi." % (nome, "" if a.riusa else
+                         "Con --riusa mantieni le sezioni esistenti. "))
+        piano.append((nome, titolo, codice))
+
+    avvisi = []
+    if "\\begin{frame}" in maschera(prima).replace("\\titlepage", ""):
+        avvisi.append("il contenuto prima della prima \\section non e' stato importato (controlla se ci sono frame utili)")
+    occupati = {f.stem.lower(): f.parent.parent.name
+                for f in [*Path(SEZ_DIR).glob("*/pics/*"), *(Path(TEMA_DIR) / "pics").glob("*")]
+                if f.suffix.lower() in ESTENSIONI_IMMAGINI}
+    cartelle = cartelle_grafiche(tex, sorgente.parent)
+
+    for nome, titolo, codice in piano:
+        crea_file_sezione(nome, titolo)
+        d = Path(prefisso_sezione(nome))
+        codice = importa_immagini(codice, nome, cartelle, occupati, avvisi)
+        graffe = re.findall(r"\\.|[{}]", maschera(codice), re.S)
+        if graffe.count("{") != graffe.count("}"):
+            avvisi.append("%s: graffe non bilanciate, controlla %s/%s.tex" % (nome, d.as_posix(), nome))
+        (d / ("%s.tex" % nome)).write_text(codice, encoding="utf-8")
+        m["proprie"].append(nome)
+        git("add", "-f", str(d))             # -f: le immagini .pdf sono spesso in .gitignore
+        print("Creata la sezione '%s' in %s/" % (nome, d.as_posix()))
+
+    for nome, codice in riusate:
+        attuale = leggi_tex(Path(prefisso_sezione(nome)) / ("%s.tex" % nome))
+        if stessa_sezione(attuale, codice, nome):
+            print("Riusata la sezione '%s' (codice equivalente a quello del file)." % nome)
+        elif "Contenuto della sezione." in attuale:
+            avvisi.append("%s: riusata, ma contiene ancora il testo del modello: il codice del file NON e' stato copiato"
+                          % nome)
+        else:
+            avvisi.append("%s: riusata senza modifiche, ma e' diversa dal file importato" % nome)
+
+    salva(m)
+    if not Path(MODULO).exists():
+        mod.update(dati_presentazione(tex))
+    if a.riusa:      # ordine del file importato; le altre sezioni del modulo restano in coda
+        mod["sezioni"] = ordine + [x for x in mod.get("sezioni", []) if x not in ordine]
+    else:
+        mod.setdefault("sezioni", []).extend(ordine)
+    salva_modulo(mod)
+    commit_se_serve("Importa %d sezioni da %s" % (len(piano), sorgente.name), MANIFEST, MODULO)
+    pubblica_sezioni([nome for nome, _, _ in piano], solo_locale=a.solo_locale)
+
+    if (Path(TEMA_DIR) / "preamble.tex").exists():
+        cmd_compose(a)
+    else:
+        avvisi.append("manca %s/preamble.tex: collega il tema con 'tema', poi esegui 'compose'" % TEMA_DIR)
+    for v in avvisi:
+        print("Attenzione: %s" % v)
+
+
+RIGHE_FINESTRA = 8     # righe dell'output di compilazione mostrate in modo scorrevole
+
+
+def _ansi_ok():
+    """True se il terminale accetta le sequenze di controllo (cursore, colori)."""
+    if not sys.stdout.isatty() or os.environ.get("TERM") == "dumb":
+        return False
+    if os.name == "nt":
+        os.system("")       # abilita le sequenze ANSI nelle console di Windows 10 o successivo
+    return True
+
+
+def _pulisci(riga):
+    riga = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", riga)           # codici colore/cursore del contenitore
+    riga = riga.replace("\t", "    ")
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", riga).rstrip()
+
+
+def _errori_latex(righe, massimo=8):
+    """Estrae dall'output le righe che indicano errori LaTeX (file:riga: o '! ...')."""
+    trovati = []
+    for r in righe:
+        if (r.startswith("! ") or re.match(r"^\S+\.(tex|sty|cls):\d+:", r)) and r not in trovati:
+            trovati.append(r)
+    return trovati[:massimo]
+
+
+def compila(tex, righe=RIGHE_FINESTRA, completo=False):
+    """Compila con Docker. Di default mostra solo una finestra scorrevole di poche righe e l'esito;
+    l'output integrale viene salvato in <cartella del file>/dist/<nome>.build.log."""
     if not shutil.which("docker"):
         raise Errore("Docker non e' installato o non e' nel PATH: serve per compilare (vedi README).")
-    return subprocess.call(["docker", "compose", "run", "--rm", "latex", tex])
+    if completo:
+        return subprocess.call(["docker", "compose", "run", "--rm", "latex", tex])
+    return _compila_compatto(["docker", "compose", "run", "--rm", "-T", "latex", tex], tex, max(1, righe))
+
+
+def _compila_compatto(cmd, tex, righe):
+    p = Path(tex)
+    dist = p.parent / "dist"
+    dist.mkdir(parents=True, exist_ok=True)
+    log_console = dist / ("%s.build.log" % p.stem)
+    tty = _ansi_ok()
+    colori = tty and "NO_COLOR" not in os.environ
+    DIM, VERDE, ROSSO, FINE = ("\033[2m", "\033[32m", "\033[31m", "\033[0m") if colori else ("", "", "", "")
+    t0 = time.time()
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    coda = queue.Queue()
+
+    def lettore():
+        for grezza in iter(proc.stdout.readline, b""):          # binario: \r non viene trasformato in a capo
+            raw = grezza.decode("utf-8", errors="replace")
+            segmenti = [x for x in raw.rstrip("\r\n").split("\r") if x.strip()]   # barre di avanzamento con \r
+            coda.put(_pulisci(segmenti[-1]) if segmenti else "")
+        coda.put(None)
+    threading.Thread(target=lettore, daemon=True).start()
+
+    finestra, tutte = [], []
+    altezza = 0
+    ultimo = 0.0
+
+    def disegna(forza=False):
+        nonlocal altezza, ultimo
+        if not tty or (not forza and time.time() - ultimo < 0.08):
+            return
+        ultimo = time.time()
+        colonne = max(20, shutil.get_terminal_size((80, 24)).columns - 1)
+        giro = "|/-\\"[int(time.time() * 8) % 4]
+        blocco = ["%s Compilazione di %s... %d s" % (giro, tex, int(time.time() - t0))] + finestra
+        out_s = ("\033[%dA" % altezza) if altezza else ""
+        for i, riga in enumerate(blocco):
+            out_s += "\033[2K\r" + (riga[:colonne] if i == 0 else DIM + riga[:colonne] + FINE) + "\n"
+        altezza = len(blocco)
+        sys.stdout.write(out_s)
+        sys.stdout.flush()
+
+    if not tty:
+        print("Compilazione di %s (output completo in %s)..." % (tex, log_console))
+    try:
+        with open(log_console, "w", encoding="utf-8") as logf:
+            while True:
+                try:
+                    riga = coda.get(timeout=0.1)
+                except queue.Empty:
+                    disegna()
+                    continue
+                if riga is None:
+                    break
+                logf.write(riga + "\n")
+                tutte.append(riga)
+                finestra.append(riga)
+                del finestra[:-righe]
+                disegna()
+        rc = proc.wait()
+    except KeyboardInterrupt:
+        proc.terminate()
+        if tty and altezza:
+            sys.stdout.write("\r\033[%dA\033[J" % altezza)
+        raise
+    if tty and altezza:
+        sys.stdout.write("\r\033[%dA\033[J" % altezza)      # cancella la finestra: resta solo l'esito
+        sys.stdout.flush()
+    durata = time.time() - t0
+    pdf = dist / ("%s.pdf" % p.stem)
+    avvisi = sum(1 for r in tutte if "Warning:" in r)
+    if rc == 0:
+        print("%s[OK]%s %s compilato in %.1f s%s -> %s" % (VERDE, FINE, tex, durata,
+              (" (%d avvisi)" % avvisi) if avvisi else "", pdf))
+    else:
+        print("%s[ERRORE]%s compilazione di %s fallita (codice %s, %.1f s)" % (ROSSO, FINE, tex, rc, durata))
+        err = _errori_latex(tutte)
+        for e in (err or tutte[-10:]):
+            print("  " + e[:200])
+        log_latex = dist / ("%s.log" % p.stem)
+        if log_latex.exists():
+            print("Log LaTeX: %s" % log_latex)
+    print("Output completo: %s" % log_console)
+    return rc
 
 
 def cmd_build(a):
-    rc = compila(a.file or "main.tex")
-    return rc
+    return compila(a.file or "main.tex", righe=a.righe, completo=a.completo)
 
 
 # ----------------------------------------------------------------------------
@@ -860,6 +1248,13 @@ def costruisci_parser():
     sp.add_argument("--titolo", help="titolo della sezione (default: dal nome)")
     sp.add_argument("--usa", action="store_true", help="aggiungila anche a modulo.json")
     sp.add_argument("--solo-locale", action="store_true", help="non inviare il branch a origin")
+
+    sp = nuovo("import-tex", "crea una sezione per ogni \\section di un file .tex e rigenera main.tex", cmd_import_tex)
+    sp.add_argument("file", type=lambda v: Path(v).resolve())    # risolto prima di spostarsi nella radice
+    sp.add_argument("--riusa", action="store_true",
+                    help="mantieni le sezioni gia' presenti con lo stesso nome e crea solo le mancanti")
+    sp.add_argument("--prefisso", default="", help="prefisso per i nomi delle sezioni (es. corso1_)")
+    sp.add_argument("--solo-locale", action="store_true", help="non inviare i branch a origin")
 
     sp = nuovo("publish", "aggiorna e invia i branch delle sezioni proprie", cmd_publish)
     sp.add_argument("nomi", nargs="*")
@@ -918,6 +1313,9 @@ def costruisci_parser():
 
     sp = nuovo("build", "compila un file .tex con Docker (default: main.tex)", cmd_build)
     sp.add_argument("file", nargs="?")
+    sp.add_argument("--righe", type=int, default=RIGHE_FINESTRA,
+                    help="righe di output mostrate durante la compilazione (default: %d)" % RIGHE_FINESTRA)
+    sp.add_argument("--completo", action="store_true", help="mostra tutto l'output, senza finestra scorrevole")
     return p
 
 
