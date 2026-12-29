@@ -26,7 +26,7 @@ from pathlib import Path
 MANIFEST = "slidenet.json"      # gestito dallo script: provenienza delle sezioni e rete di repo
 MODULO = "modulo.json"      # modificabile a mano: titolo e ordine delle sezioni del modulo
 SEZ_DIR = "sezioni"
-VERSIONE = "1.3.0"
+VERSIONE = "1.4.1"
 TEMA_DIR = "common"
 TOOLS_DIR = "tools"
 COMPONENTI = (TEMA_DIR, TOOLS_DIR)   # cartelle condivise, collegate a una repository sorgente
@@ -947,7 +947,7 @@ def trova_immagine(rif, cartelle):
     return None
 
 
-def importa_immagini(codice, nome, cartelle, occupati, avvisi):
+def importa_immagini(codice, nome, cartelle, occupati, avvisi, extra=()):
     """Copia in sezioni/<nome>/pics le immagini citate nel codice e toglie il percorso dai riferimenti.
     'occupati' (nome senza estensione -> sezione) evita omonimie: tutte le pics sono nei percorsi di ricerca."""
     pics = Path(prefisso_sezione(nome)) / "pics"
@@ -960,11 +960,14 @@ def importa_immagini(codice, nome, cartelle, occupati, avvisi):
             continue
         origine = trova_immagine(rif, cartelle)
         base_rif = Path(rif).name
+        if origine is None:      # cartelle indicate con --immagini: percorso intero, poi solo il nome
+            origine = trova_immagine(rif, extra) or trova_immagine(base_rif, extra)
         if origine is None:
             if trova_immagine(base_rif, [Path(TEMA_DIR) / "pics"]):
                 sostituzioni.append((a, b, base_rif))        # e' un'immagine del tema
             else:
-                avvisi.append("%s: immagine non trovata, riferimento lasciato invariato: %s" % (nome, rif))
+                avvisi.append("%s: immagine non trovata, riferimento lasciato invariato: %s (cercata in %s)"
+                              % (nome, rif, cartelle[0] / rif))
             continue
         chiave = str(origine.resolve())
         if chiave not in fatte:
@@ -1022,7 +1025,7 @@ def cmd_import_tex(a):
         raise Errore("Il file %s non esiste." % sorgente)
     principale = Path("main.tex")
     if principale.exists():
-        if sorgente == principale.resolve():
+        if sorgente.resolve() == principale.resolve():
             raise Errore("main.tex viene rigenerato dallo script: rinomina il file da importare.")
         if "FILE GENERATO" not in leggi_tex(principale)[:200]:
             raise Errore("main.tex non e' stato generato dallo script e verrebbe sovrascritto: rinominalo e riprova.")
@@ -1064,11 +1067,13 @@ def cmd_import_tex(a):
                 for f in [*Path(SEZ_DIR).glob("*/pics/*"), *(Path(TEMA_DIR) / "pics").glob("*")]
                 if f.suffix.lower() in ESTENSIONI_IMMAGINI}
     cartelle = cartelle_grafiche(tex, sorgente.parent)
+    if sorgente.resolve().parent != sorgente.parent.resolve():     # il .tex e' un collegamento simbolico
+        cartelle += cartelle_grafiche(tex, sorgente.resolve().parent)
 
     for nome, titolo, codice in piano:
         crea_file_sezione(nome, titolo)
         d = Path(prefisso_sezione(nome))
-        codice = importa_immagini(codice, nome, cartelle, occupati, avvisi)
+        codice = importa_immagini(codice, nome, cartelle, occupati, avvisi, a.immagini)
         graffe = re.findall(r"\\.|[{}]", maschera(codice), re.S)
         if graffe.count("{") != graffe.count("}"):
             avvisi.append("%s: graffe non bilanciate, controlla %s/%s.tex" % (nome, d.as_posix(), nome))
@@ -1250,7 +1255,9 @@ def costruisci_parser():
     sp.add_argument("--solo-locale", action="store_true", help="non inviare il branch a origin")
 
     sp = nuovo("import-tex", "crea una sezione per ogni \\section di un file .tex e rigenera main.tex", cmd_import_tex)
-    sp.add_argument("file", type=lambda v: Path(v).resolve())    # risolto prima di spostarsi nella radice
+    sp.add_argument("file", type=lambda v: Path(v).absolute())    # risolto prima di spostarsi nella radice
+    sp.add_argument("--immagini", action="append", default=[], type=lambda v: Path(v).resolve(),
+                    help="cartella in cui cercare le immagini non trovate (ripetibile)")
     sp.add_argument("--riusa", action="store_true",
                     help="mantieni le sezioni gia' presenti con lo stesso nome e crea solo le mancanti")
     sp.add_argument("--prefisso", default="", help="prefisso per i nomi delle sezioni (es. corso1_)")
